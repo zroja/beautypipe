@@ -1,11 +1,13 @@
 # beautypipe
 
-A small, runnable reference pipeline for makeup / beauty product data, built to measure one thing:
-**when a Kafka consumer falls behind, is it the stream or the sink?**
+A small, runnable reference pipeline for makeup / beauty product data, built to answer two questions:
+**when a Kafka consumer falls behind, is it the stream or the sink, and when does the lag number itself mislead you?**
 
 Everything is Python (`confluent-kafka`, `psycopg`, `matplotlib`). There is no Java code to write or
-read. The broker is just infrastructure: Apache Kafka (managed by the Strimzi operator) in the Kubernetes setup, with
-Redpanda, a Kafka-compatible broker, used as a comparison and in `docker-compose.yml`.
+read. The broker is just infrastructure: Apache Kafka (managed by the Strimzi operator) in the Kubernetes setup.
+Redpanda, a Kafka-compatible broker that is source-available rather than open source, is used only as an optional
+comparison and in `docker-compose.yml`. The main pipeline uses open-source tools only: Apache Kafka, Strimzi, KEDA,
+Kubernetes and PostgreSQL.
 
 Experiments, in the order they are described below:
 
@@ -19,9 +21,17 @@ Experiments, in the order they are described below:
 5. **Real catalog data** ([Open Beauty Facts](#real-catalog-data-open-beauty-facts)): the product catalog can be
    real, not generated. The events are always synthetic.
 
-It backs the talk *"Blush, Batch, and Backpressure: Why Autoscaling Won't Fix Your Lagging Consumer"* with numbers
-anyone can reproduce. The central finding: lag has several causes, and adding consumers fixes only one of them
-(a slow sink), not a starved database or a consumer stuck on a bad record.
+It backs the talk *"Your Consumer Lag Number Is Lying to You"* with the code and raw results. Two findings run through
+it:
+
+- Lag hides things. Skipping bad records brought lag to zero while 237 events were silently lost, and a lag probe
+  inside the consumer slowed the very consumer it measured (single-machine test: drain time 66 s with the probe, 10 s without).
+- Lag has several causes that look the same on a graph, and adding consumers fixes only one of them (a slow sink), not
+  a starved database or a consumer stuck on a bad record. The three-question checklist is a slow sink, a starved
+  database, or a stuck partition.
+
+The Kubernetes experiments ran on Kafka only. The checklist is the part that should carry over to other queues KEDA can
+scale on; that is reasoning, not something tested here.
 
 ## What it does
 
@@ -454,6 +464,7 @@ python -m beautypipe.consumer --topic beauty.events --sink parquet              
 | Talk section | Where to look |
 |---|---|
 | The setup: messy beauty data, the event stream | `catalog.py`, `normalize.py`, `tests/test_normalize.py`, diagram above |
+| Lag looks healthy while data is lost | [section 5](#5-what-happens-when-individual-events-are-malformed) (skip loses 237, DLQ loses 0) |
 | Measuring lag honestly (outside the consumer) | `consumer.py` metrics, `k8s_bench.py` sampler, [A measurement lesson](#a-measurement-lesson-worth-telling-in-the-talk) |
 | Cause 1, slow sink | `sinks.py` naive vs batched, [section 2](#2-scale-out-the-consumers-or-fix-the-sink) |
 | Cause 2, starved database | [section 3](#3-what-if-the-database-is-the-constrained-resource) |
