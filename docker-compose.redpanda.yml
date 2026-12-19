@@ -1,3 +1,4 @@
+# Optional: Redpanda (Kafka-compatible, source-available) instead of Apache Kafka, for the broker comparison.
 services:
   redpanda:
     image: docker.redpanda.com/redpandadata/redpanda:latest
