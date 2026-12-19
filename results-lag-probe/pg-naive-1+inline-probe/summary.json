@@ -1,0 +1,19 @@
+{
+  "scenario": "pg-naive-1+inline-probe",
+  "sink": "pg-naive",
+  "consumers": 1,
+  "batchjob": false,
+  "lag_probe": "inline",
+  "rate": 8000,
+  "duration": 30.0,
+  "sent": 239988,
+  "produce_start": 1797723665.0166059,
+  "produce_end": 1797723695.022304,
+  "drain_end": 1797723769.05948,
+  "drained": true,
+  "validation": {
+    "events": 239988,
+    "stats_total": 239988,
+    "mismatched_products": 0
+  }
+}

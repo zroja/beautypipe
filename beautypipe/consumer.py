@@ -3,9 +3,13 @@
     python -m beautypipe.consumer --topic beauty.events --sink pg-batched --metrics out/c0.jsonl
 
 Lag is computed as (high watermark - next offset to be consumed) per assigned partition.
-High watermarks come from a separate background consumer so that measuring lag never
-blocks the consuming thread (a blocking lag query on the main consumer was found to stall
+By default the high watermarks come from a separate background consumer so that measuring lag
+never blocks the consuming thread (a blocking lag query on the main consumer was found to stall
 it for ~2 s per call while a backlog existed, which distorted the very thing being measured).
+
+`--lag-probe inline` brings the slow behaviour back on purpose, by asking the consuming consumer for the
+high watermarks once per metrics window. It exists only to reproduce and measure that effect
+(see "A lag probe that slowed the consumer it measured" in the README). Do not use it for real work.
 """
 
 import argparse
@@ -102,9 +106,17 @@ def run(args: argparse.Namespace) -> None:
 
     consumer.subscribe([args.topic], on_assign=on_assign, on_revoke=on_revoke)
     sampler = HighWatermarkSampler(args.topic)
-    sampler.start()
+    if args.lag_probe == "background":
+        sampler.start()
 
     def lag() -> int:
+        if args.lag_probe == "inline":
+            total_lag = 0
+            for tp in consumer.assignment():
+                low, high = consumer.get_watermark_offsets(tp, timeout=5, cached=False)
+                position = consumer.position([tp])[0].offset
+                total_lag += high - (position if position >= 0 else low)
+            return total_lag
         return sum(max(0, sampler.highs.get(p, 0) - next_offset.get(p, 0)) for p in list(assigned))
 
     window = Window()
@@ -220,6 +232,9 @@ def main() -> None:
     parser.add_argument("--on-bad-event", choices=["fail", "dlq", "skip"], default="dlq",
                         help="fail: exit (poison pill), dlq: publish to the dead-letter topic, skip: drop silently")
     parser.add_argument("--dlq-topic", default=None, help="default: <topic>.dlq")
+    parser.add_argument("--lag-probe", choices=["background", "inline"], default="background",
+                        help="background: high watermarks from a separate consumer (default). "
+                             "inline: query them on the consuming consumer, which blocks it (demonstration only)")
     parser.add_argument("--poll-size", type=int, default=500, help="max messages per poll")
     parser.add_argument("--until-drained", action="store_true", help="exit once lag has been 0 for 2 seconds")
     parser.add_argument("--timeout", type=float, default=300)
