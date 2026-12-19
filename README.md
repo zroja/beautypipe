@@ -1,13 +1,32 @@
 # beautypipe
 
-A small, runnable reference pipeline for makeup / beauty product data, built to answer two questions:
+The code and raw results behind the KubeCon talk **"Your Consumer Lag Number Is Lying to You"**.
+
+A small, runnable pipeline for makeup / beauty product data, built to answer one question:
 **when a Kafka consumer falls behind, is it the stream or the sink, and when does the lag number itself mislead you?**
 
 Everything is Python (`confluent-kafka`, `psycopg`, `matplotlib`). There is no Java code to write or
-read. The broker is just infrastructure: Apache Kafka (managed by the Strimzi operator) in the Kubernetes setup.
-Redpanda, a Kafka-compatible broker that is source-available rather than open source, is used only as an optional
-comparison and in `docker-compose.yml`. The main pipeline uses open-source tools only: Apache Kafka, Strimzi, KEDA,
-Kubernetes and PostgreSQL.
+read. The examples use open-source tools only: Apache Kafka (managed by the Strimzi operator on Kubernetes), KEDA,
+Kubernetes and PostgreSQL. Redpanda, a Kafka-compatible broker that is source-available rather than open source, appears
+only as an optional comparison ([section 6](#6-do-the-results-hold-on-another-broker-redpanda) and
+`docker-compose.redpanda.yml`).
+
+## The talk in four claims, and where each one is shown
+
+1. **Lag can say "fine" while data is gone.** Skipping bad records brought lag to 0 while **237 events** were silently
+   lost; a dead-letter topic lost none ([section 5](#5-what-happens-when-individual-events-are-malformed)).
+2. **The probe can be the problem.** A lag probe that queried the broker through the consuming consumer blocked it. In the
+   original single-machine test the same load drained in 66 s with the probe and 10 s without (about six times slower);
+   re-running it on Apache Kafka 4.3.1 reproduced the stall, with a smaller factor, and showed that the consumer's own
+   throughput numbers did not reveal it ([A lag probe that slowed the consumer it measured](#a-lag-probe-that-slowed-the-consumer-it-measured)).
+3. **A slow sink, a starved database and a stuck partition look identical on a lag graph**, and need different fixes
+   ([Three look-alike causes](#three-look-alike-causes-of-lag)). KEDA and "just add more pods" fix only the first, and
+   only expensively ([When more pods help](#when-keda-and-more-pods-help-and-when-they-only-add-cost)).
+4. **Measure backlog and staleness outside the consumer**, and answer three questions before you autoscale on any queue
+   ([the checklist](#the-three-question-checklist) and [`beautypipe.watch`](#measuring-backlog-and-staleness-outside-the-consumer)).
+
+The Kubernetes experiments ran on Kafka only. The checklist is written so that it carries over to other queues KEDA can
+scale on (SQS, RabbitMQ, Pub/Sub and so on); that is reasoning, not something tested here.
 
 Experiments, in the order they are described below:
 
@@ -16,22 +35,100 @@ Experiments, in the order they are described below:
    and a resource-limited Postgres pod.
 3. **Schema changes and malformed records** ([section 4 and 5](#4-what-happens-when-the-producer-changes-the-schema)):
    a producer deploys a new schema version, and bad events arrive. Crash loop, silent loss, or dead-letter topic?
-4. **Storage format** ([Postgres vs Parquet + DuckDB](#storage-format-postgres-vs-parquet--duckdb)): the same
+4. **The lag probe** ([below](#a-lag-probe-that-slowed-the-consumer-it-measured)): measuring lag inside the consumer
+   versus outside it.
+5. **Storage format** ([Postgres vs Parquet + DuckDB](#storage-format-postgres-vs-parquet--duckdb)): the same
    2 million events in a row store and in a columnar format, ingest cost, disk, and which queries each one wins.
-5. **Real catalog data** ([Open Beauty Facts](#real-catalog-data-open-beauty-facts)): the product catalog can be
+6. **Real catalog data** ([Open Beauty Facts](#real-catalog-data-open-beauty-facts)): the product catalog can be
    real, not generated. The events are always synthetic.
 
-It backs the talk *"Your Consumer Lag Number Is Lying to You"* with the code and raw results. Two findings run through
-it:
+## The three-question checklist
 
-- Lag hides things. Skipping bad records brought lag to zero while 237 events were silently lost, and a lag probe
-  inside the consumer slowed the very consumer it measured (single-machine test: drain time 66 s with the probe, 10 s without).
-- Lag has several causes that look the same on a graph, and adding consumers fixes only one of them (a slow sink), not
-  a starved database or a consumer stuck on a bad record. The three-question checklist is a slow sink, a starved
-  database, or a stuck partition.
+Ask these, in this order, before you add consumers to any queue-based system. Each one is answered from outside the
+consumers (next section), and each maps to one of the three look-alike causes.
 
-The Kubernetes experiments ran on Kafka only. The checklist is the part that should carry over to other queues KEDA can
-scale on; that is reasoning, not something tested here.
+| # | Question | If the answer is bad | What it means for autoscaling |
+|---|---|---|---|
+| 1 | **Is every partition (or queue shard) that has a backlog moving?** Compare the committed position over a window. | One is frozen: **a stuck partition**. Something it cannot process is at the head of it. | More consumers cannot help: only one consumer reads a partition. Fix or dead-letter the record. |
+| 2 | **Is whatever the consumers write to already at its limit?** CPU throttling, connection or IOPS limits on the database or API behind them. | It is saturated: **a starved database**. | More consumers add cost and load to the bottleneck, not throughput. |
+| 3 | **When the backlog is 0, does what arrived equal what was sent?** Stored plus dead-lettered must equal produced. | It does not: **records were skipped**. | Nothing to scale. The lag graph is green and wrong. |
+
+If every answer is fine and the backlog still grows, the consumers themselves are the bottleneck: **a slow sink**,
+usually per-event commits. That is the one case where more pods help, and fixing the per-event work is usually cheaper
+than adding pods.
+
+### Three look-alike causes of lag
+
+![look-alike lag](results-k8s/lookalike.png)
+
+Top row: the backlog each run built up, which is what a lag graph shows. Bottom row: the signal, measured outside the
+consumer, that separates them. Diagnosis made by [`beautypipe.watch.diagnose`](beautypipe/watch.py) 55 s into each run
+(look-back window 20 s), from the recorded database and Postgres cgroup samples:
+
+| Run | Backlog at 55 s | Stored events/s | Postgres CPU throttled | Diagnosis from outside signals |
+|---|---:|---:|---:|---|
+| Slow sink: per-event writes, 1 pod, 3,000 events/s | 125,204 | 652 | 0% | slow-sink |
+| Starved database: batched writes, Postgres at 0.05 CPU, 4,000 events/s | 76,482 | 1,973 | 143% | starved-database |
+| Stuck partition: bad record, fail-fast consumer, 1,000 events/s | 42,679 | 0 | 0% | stuck-partition |
+
+Caveats: the three runs used different rates, so the backlog sizes differ; the point is that the backlog number alone
+does not say which problem you have. The recorded Kubernetes samples have no per-partition offsets, so for this table the
+stored-event count stands in for the committed offset of one pseudo-partition ("is anything being stored?"). The live tool
+below reads real per-partition offsets. Regenerate with `python -m beautypipe.lookalike --results results-k8s`.
+
+### When KEDA and "more pods" help, and when they only add cost
+
+Numbers from the Kubernetes experiments below (Apache Kafka on Strimzi, KEDA scaling on consumer lag, 1 to 8 pods):
+
+| Cause | Did autoscaling help? | Evidence | Section |
+|---|---|---|---|
+| Slow sink (per-event commits) | **Yes, and it is the expensive fix.** | Drain 180 s to 10 s, but 428 pod-seconds and 8 database connections, against 64 pod-seconds and 1 connection for one pod with a batched sink. | [2](#2-scale-out-the-consumers-or-fix-the-sink) |
+| Starved database | **No.** | 6 pods (3.6x the pod-seconds), drain 52 s against 54 s, Postgres throttled almost twice as long. | [3](#3-what-if-the-database-is-the-constrained-resource) |
+| Stuck partition (bad record, fail-fast) | **No.** | 8 pods requested, 24 restarts, 3,435 of 44,886 valid events stored against 2,316 without KEDA. | [5](#5-what-happens-when-individual-events-are-malformed) |
+| Skipped records | **Nothing to scale.** | Lag 0, dashboard green, 237 events gone. A dead-letter topic kept all 237. | [5](#5-what-happens-when-individual-events-are-malformed) |
+
+### Measuring backlog and staleness outside the consumer
+
+[`beautypipe/watch.py`](beautypipe/watch.py) is a separate process with its own connections. It never joins the consumer
+group (it only reads the group's committed offsets), so it cannot slow the consumers down, and it does not rely on
+anything the consumers report about themselves. Per sample it records:
+
+- **Backlog** per partition: log end offset minus the group's committed offset, from the broker.
+- **Staleness**: the age of the oldest record the group has not committed yet (the real answer to "how old is my data"),
+  per partition and as the worst partition.
+- **Arrival**: events stored, from the database, and events produced, from the broker's end offsets.
+- **Dead letters**: the size of the dead-letter topic, so that produced = stored + dead-lettered can be checked.
+- **Database saturation** (optional): Postgres CPU throttling from its container cgroup (`--k8s`, or
+  `--pg-cpu-stat-cmd` with any command that prints a cgroup `cpu.stat`).
+
+Then it answers the three checklist questions and prints a verdict (`healthy`, `slow-sink`, `starved-database`,
+`stuck-partition` or `lost-events`):
+
+```bash
+python -m beautypipe.watch --topic beauty.events --group beauty-consumers --duration 60 --out watch.jsonl
+python -m beautypipe.watch --topic beauty.events --group beauty-consumers --k8s    # adds Postgres throttling in the kind cluster
+```
+
+```
+backlog    24514  staleness   25.6s  stored      485  dead-lettered     0 arriving    436/s  stored      0/s moving=!!!!
+...
+Verdict: stuck-partition. A partition with a backlog is not moving. Adding consumers will not help: ...
+  [!!] 1. Is every partition with a backlog moving? No: stuck partition 0 at offset 124, partition 1 at offset 118, ...
+```
+
+(`moving=` shows one character per partition: `+` committed offset moved, `.` caught up, `!` backlog but not moving.)
+
+I ran it live on a local Apache Kafka 4.3.1 and Postgres 16 against four setups: a per-event sink fed 8,000 events/s,
+about twice what it can write (verdict `slow-sink`), a fail-fast consumer meeting malformed records (`stuck-partition`, with the stuck offsets
+of all four partitions), a consumer that skips bad records (`lost-events`: 79 of 14,996 events neither stored nor
+dead-lettered, with the backlog at 0), and the same with a dead-letter topic (`healthy`, 79 dead-lettered). The
+`starved-database` branch is covered by unit tests ([`tests/test_watch.py`](tests/test_watch.py)), by the recorded
+Kubernetes samples above, and by a live run with a stand-in `--pg-cpu-stat-cmd`, not by a live starved Postgres.
+
+Limits: the verdict is a heuristic over a look-back window (20 s by default). "Slow sink" is a diagnosis by elimination
+(everything moves, the database is not saturated, the backlog grows), so confirm it by checking the sink's time per event
+or by adding one consumer and seeing whether the drain rate rises. The stored count assumes the `events` table holds only
+this topic's events, as in these experiments, and a redriven dead-letter topic is counted twice.
 
 ## What it does
 
@@ -108,17 +205,40 @@ consumer kept up with the no-op sink (peak lag 59 events, p99 end-to-end latency
 - One run per scenario, on a shared VM. Treat differences of a few percent as noise; the order-of-magnitude gaps
   are what matter. Re-run with `--duration` and `--rate` of your choice.
 - Synthetic data. Shapes (skewed popularity, messy names) are realistic; absolute values are not.
-- I measured on Apache Kafka 4.x in KRaft mode, because Docker was not available in the environment where the
-  numbers were produced. `docker-compose.yml` uses Redpanda, which speaks the same protocol, so the code is
-  unchanged but absolute numbers will differ slightly.
+- These numbers were measured on Apache Kafka 4.x in KRaft mode, started without Docker. `docker-compose.yml` runs the
+  same Kafka release (`apache/kafka:4.3.1`) plus Postgres, but I have not run that compose file, so absolute numbers on
+  your machine will differ.
 
-### A measurement lesson worth telling in the talk
+### A lag probe that slowed the consumer it measured
 
 The first benchmark run showed the per-event sink draining at roughly 220 events/s, far slower than its own
 0.9 ms/event sink time implied. The cause was my instrumentation: querying high watermarks on the consuming
 consumer blocked it for about 2 s per call whenever a backlog existed. Moving the watermark queries to a separate
 background consumer (see the docstring in `beautypipe/consumer.py`) fixed it, and the drain time dropped from
-66 s to 10 s. **Check that your metrics are not part of your latency.**
+66 s to 10 s (about six times). **Check that your metrics are not part of your latency.**
+
+That fix is the default, and the old behaviour is kept behind a flag so the effect can be measured again:
+`python -m beautypipe.consumer --lag-probe inline` asks the consuming consumer for the watermarks once per second. I
+re-ran it on a different machine and a newer broker (4 vCPU VM, Apache Kafka 4.3.1, Postgres 16 on the same VM), with the
+per-event sink at 8,000 events/s for 30 s so that a large backlog builds. Raw data and chart:
+[`results-lag-probe/`](results-lag-probe/summary.md).
+
+![lag probe](results-lag-probe/lag-probe.png)
+
+| Lag probe | Peak backlog | Drain after producer stops | Windows where the consumer was blocked | Longest block | Real events/s while running |
+|---|---:|---:|---:|---:|---:|
+| In the background (default) | 123,256 | 29 s | 0 | 0.0 s | 3,812 |
+| Inline, on the consuming consumer | 121,525 | 74 s | 23 | 2.0 s | 2,238 |
+
+- **The stall reproduced**: each probe call blocked the consumer for about 2 s, and the drain took 2.6x as long. That is
+  less than the original six. I did not establish why; this machine's Postgres is faster (0.23 ms per event here against
+  0.88 ms), and the stall only started about 9 s after the producer stopped, so it hit 23 of 59 one-second windows. Do not
+  read 2.6x or 6x as a general constant: it depends on how long the probe blocks and for how much of the run.
+- **The consumer's own numbers hid it.** In the blocked windows it kept reporting about 4,100 events/s while the real rate,
+  per wall-clock second, was about 1,400 events/s, because the blocked time falls between its windows. Only an outside
+  observer (events stored per second, or the lag as seen by [`beautypipe.watch`](beautypipe/watch.py)) shows the stall.
+- I did not investigate why the stall begins when it does, so I make no claim about the mechanism inside librdkafka or the
+  broker. One run per variant.
 
 ## Kubernetes experiments
 
@@ -399,7 +519,7 @@ if you redistribute it.
 Requirements: Python 3.10+, and a Kafka-compatible broker and Postgres. With Docker:
 
 ```bash
-docker compose up -d                       # Redpanda on :9092, Postgres on :5432
+docker compose up -d                       # Apache Kafka on :9092, Postgres on :5432 (Redpanda: docker compose -f docker-compose.redpanda.yml up -d)
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                  # ".[report]" if you only need the charts, ".[columnar]" for Parquet/DuckDB
 
@@ -408,6 +528,13 @@ pytest                                     # unit + idempotency tests (needs Pos
 python -m beautypipe.bench                 # all scenarios, about 10 minutes -> results/
 python -m beautypipe.report                # results/overview.png + results/summary.md
 python -m beautypipe.storage_bench         # Postgres vs Parquet + DuckDB -> results-storage/
+
+# lag probe inside vs outside the consumer -> results-lag-probe/
+python -m beautypipe.bench --scenarios pg-naive-1,pg-naive-1+inline-probe --rate 8000 --duration 30 --out results-lag-probe --no-replay-check
+python -m beautypipe.probe_report --results results-lag-probe
+
+# measure a running consumer group from outside, and get a verdict
+python -m beautypipe.watch --topic beauty.events --group beauty-consumers --duration 60
 ```
 
 Useful variations:
@@ -448,27 +575,35 @@ python -m beautypipe.consumer --topic beauty.events --sink parquet              
 | `beautypipe/producer.py` | Paced Kafka producer |
 | `beautypipe/sinks.py` | `blackhole`, `pg-naive`, `pg-batched` sinks |
 | `beautypipe/parquet_sink.py`, `storage_bench.py` | Parquet sink, compaction, Postgres vs DuckDB benchmark |
-| `beautypipe/consumer.py` | Instrumented consumer (lag, throughput, latency, decoder and bad-event policy) |
+| `beautypipe/consumer.py` | Instrumented consumer (lag, throughput, latency, decoder and bad-event policy, `--lag-probe`) |
 | `beautypipe/batchjob.py` | Catalog seeding and the periodic batch refresh |
 | `beautypipe/bench.py` | Runs scenarios, validates, runs the replay check |
 | `beautypipe/report.py` | Charts and markdown summary |
+| `beautypipe/watch.py` | Measures backlog, staleness, stored and dead-lettered events from outside the consumer group and gives a verdict (the checklist, in code) |
+| `beautypipe/lookalike.py` | Chart and table: three causes of lag that look alike, from the Kubernetes results |
+| `beautypipe/probe_report.py` | Chart and table: lag probe inside vs outside the consumer |
 | `beautypipe/k8s_bench.py`, `k8s_report.py` | Kubernetes experiments and their charts |
 | `k8s/` | Manifests: Strimzi Kafka, Redpanda, Postgres, consumer Deployment, batch Job/CronJob, KEDA ScaledObject, kind config |
 | `scripts/k8s-up.sh` | Builds and loads images, creates the cluster, installs KEDA and the broker (Strimzi Kafka by default, `BROKER=redpanda` for Redpanda) |
 | `beautypipe/compare_brokers.py` | Side-by-side table of the two brokers' results |
 | `Dockerfile` | Image used by the consumer, producer and batch pods |
-| `tests/` | Normalization, schema decoding, event determinism, sink idempotency and Parquet sink tests |
+| `tests/` | Normalization, schema decoding, event determinism, sink idempotency, Parquet sink and `watch` verdict tests |
 
 ## Mapping to the talk outline
 
 | Talk section | Where to look |
 |---|---|
-| The setup: messy beauty data, the event stream | `catalog.py`, `normalize.py`, `tests/test_normalize.py`, diagram above |
-| Lag looks healthy while data is lost | [section 5](#5-what-happens-when-individual-events-are-malformed) (skip loses 237, DLQ loses 0) |
-| Measuring lag honestly (outside the consumer) | `consumer.py` metrics, `k8s_bench.py` sampler, [A measurement lesson](#a-measurement-lesson-worth-telling-in-the-talk) |
+| The hook: lag is zero, 237 events are gone | [section 5](#5-what-happens-when-individual-events-are-malformed) (skip loses 237, DLQ loses 0) |
+| The probe that blocked the consumer it measured | [A lag probe that slowed the consumer it measured](#a-lag-probe-that-slowed-the-consumer-it-measured), `consumer.py --lag-probe`, `results-lag-probe/` |
+| The setup: messy beauty data, the event stream | `catalog.py`, `normalize.py`, `tests/test_normalize.py`, diagram below |
+| Three causes that look identical on a graph | [Three look-alike causes](#three-look-alike-causes-of-lag), `lookalike.py` |
 | Cause 1, slow sink | `sinks.py` naive vs batched, [section 2](#2-scale-out-the-consumers-or-fix-the-sink) |
 | Cause 2, starved database | [section 3](#3-what-if-the-database-is-the-constrained-resource) |
 | Cause 3, stuck on a bad record | `schema.py`, `dlq.py`, [sections 4 and 5](#4-what-happens-when-the-producer-changes-the-schema) |
+| When KEDA and more pods help, and when they only add cost | [When KEDA and "more pods" help](#when-keda-and-more-pods-help-and-when-they-only-add-cost), sections 2, 3 and 5 |
+| How a dead-letter topic keeps what skipping loses | `dlq.py`, [section 5](#5-what-happens-when-individual-events-are-malformed), [section 4](#4-what-happens-when-the-producer-changes-the-schema) (redrive) |
+| The three-question checklist | [The three-question checklist](#the-three-question-checklist), `watch.py`, `tests/test_watch.py` |
+| Measuring backlog and staleness outside the consumer | [Measuring backlog and staleness outside the consumer](#measuring-backlog-and-staleness-outside-the-consumer), `watch.py`, `k8s_bench.py` sampler |
 | Idempotency as the safety net | `sinks.py`, `bench.py` replay check, `tests/test_events_and_sinks.py`, [section 1](#1-what-happens-when-a-consumer-pod-dies) |
 | Extras not in the talk | [Storage formats](#storage-format-postgres-vs-parquet--duckdb), [Open Beauty Facts](#real-catalog-data-open-beauty-facts), [second broker](#6-do-the-results-hold-on-another-broker-redpanda) |
 
