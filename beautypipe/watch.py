@@ -104,6 +104,8 @@ def diagnose(samples: list[dict], th: Thresholds | None = None) -> Verdict:
     if not samples:
         return Verdict("unknown", "No samples.")
     last = samples[-1]
+    if last["produced"] == 0:
+        return Verdict("unknown", "Nothing has been produced to this topic yet, so there is nothing to diagnose.")
     findings: list[Finding] = []
 
     stuck = stuck_partitions(samples, th)
