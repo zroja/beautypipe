@@ -10,6 +10,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# 127.0.0.1 instead of localhost: on macOS localhost tries IPv6 first, which Docker does not serve, and librdkafka logs errors.
+export KAFKA_BOOTSTRAP=${KAFKA_BOOTSTRAP:-127.0.0.1:9092}
+
 scenario=${1:?usage: $0 slow-sink|stuck|skip|dlq}
 case "$scenario" in
   slow-sink) sink=pg-naive   on_bad=dlq  rate=8000 produce_s=25 watch_s=24 extra=() ;;
@@ -34,5 +37,5 @@ consumer=$!
 trap 'kill $consumer 2>/dev/null || true' EXIT
 until grep -q READY /tmp/demo-consumer.log; do sleep 0.5; done
 
-python -m beautypipe.producer --topic "$topic" --rate "$rate" --duration "$produce_s" "${extra[@]}" > /tmp/demo-producer.log 2>&1 &
+python -m beautypipe.producer --topic "$topic" --rate "$rate" --duration "$produce_s" ${extra[@]+"${extra[@]}"} > /tmp/demo-producer.log 2>&1 &
 python -m beautypipe.watch --topic "$topic" --group "$group" --duration "$watch_s" --interval 2

@@ -433,6 +433,8 @@ python -m beautypipe.consumer --topic beauty.events --sink pg-batched --metrics 
 python -m beautypipe.batchjob loop --every 6
 ```
 
+If something else on your machine already uses port 5432, start the database on another port with `POSTGRES_PORT=5433 docker compose up -d` and set `DATABASE_URL=postgresql://beauty:beauty@localhost:5433/beauty`.
+
 Settings (environment variables): `KAFKA_BOOTSTRAP` (default `localhost:9092`), `DATABASE_URL` (default
 `postgresql://beauty:beauty@localhost:5432/beauty`), `NUM_PRODUCTS`, `SHADES_PER_PRODUCT`, `PARTITIONS`, `CATALOG` (`synthetic` or `obf`), `PARQUET_DIR`.
 

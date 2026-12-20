@@ -74,3 +74,8 @@ def test_dead_lettered_events_count_as_accounted_for():
 
 def test_no_samples():
     assert diagnose([]).cause == "unknown"
+
+
+def test_an_empty_topic_is_not_reported_as_healthy():
+    samples = run(30, lambda t: {0: (0, 0)}, lambda t: 0, lambda t: 0)
+    assert diagnose(samples, TH).cause == "unknown"
