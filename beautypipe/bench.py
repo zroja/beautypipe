@@ -23,7 +23,10 @@ SCENARIOS = {
     "pg-batched-1": {"sink": "pg-batched", "consumers": 1, "batchjob": False},
     "pg-naive-1+batch": {"sink": "pg-naive", "consumers": 1, "batchjob": True},
     "pg-batched-1+batch": {"sink": "pg-batched", "consumers": 1, "batchjob": True},
+    # Same as pg-naive-1, but the lag probe runs on the consuming consumer (see consumer.py).
+    "pg-naive-1+inline-probe": {"sink": "pg-naive", "consumers": 1, "batchjob": False, "lag_probe": "inline"},
 }
+DEFAULT_SCENARIOS = [name for name in SCENARIOS if "probe" not in name]
 
 
 def _spawn(module: str, *args: str, log: Path) -> subprocess.Popen:
@@ -82,7 +85,8 @@ def run_scenario(name: str, rate: int, duration: float, results: Path, drain_tim
         log = out / f"consumer-{i}.log"
         consumers.append(
             _spawn("consumer", "--topic", topic, "--group", group, "--sink", cfg["sink"],
-                   "--metrics", str(out / f"consumer-{i}.jsonl"), log=log)
+                   "--metrics", str(out / f"consumer-{i}.jsonl"), "--lag-probe", cfg.get("lag_probe", "background"),
+                   log=log)
         )
     for i in range(cfg["consumers"]):
         _wait_for(out / f"consumer-{i}.log", "READY", 60)
@@ -146,7 +150,7 @@ def _replay(topic: str, sink: str, out: Path) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenarios", default=",".join(SCENARIOS), help=f"comma separated: {', '.join(SCENARIOS)}")
+    parser.add_argument("--scenarios", default=",".join(DEFAULT_SCENARIOS), help=f"comma separated: {', '.join(SCENARIOS)}")
     parser.add_argument("--rate", type=int, default=1500, help="events per second")
     parser.add_argument("--duration", type=float, default=30, help="seconds of production")
     parser.add_argument("--drain-timeout", type=float, default=240)

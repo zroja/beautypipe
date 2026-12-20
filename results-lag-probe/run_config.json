@@ -1,0 +1,8 @@
+{
+  "rate": 8000,
+  "duration": 30.0,
+  "partitions": 4,
+  "num_products": 5000,
+  "shades_per_product": 6,
+  "catalog": "synthetic"
+}
