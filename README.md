@@ -1,7 +1,5 @@
 # beautypipe
 
-The code and raw results behind the KubeCon talk **"Your Consumer Lag Number Is Lying to You"**.
-
 A small, runnable pipeline for makeup / beauty product data, built to answer one question:
 **when a Kafka consumer falls behind, is it the stream or the sink, and when does the lag number itself mislead you?**
 
