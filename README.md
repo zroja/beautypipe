@@ -448,6 +448,26 @@ python -m beautypipe.dlq redrive --topic beauty.events.dlq --target beauty.event
 python -m beautypipe.consumer --topic beauty.events --sink parquet                              # needs .[columnar]
 ```
 
+## Demo
+
+Three ways to show this, from safest to most work:
+
+1. **No infrastructure**: show the charts and tables in this README (`results-k8s/lookalike.png`, `results-k8s/scaling-vs-sink.png`,
+   `results-k8s/malformed-events.png`, `results-lag-probe/lag-probe.png`). `python -m beautypipe.lookalike` rebuilds the
+   look-alike chart from the recorded data in a second.
+2. **Live on a laptop (about 10 minutes of setup)**: `docker compose up -d`, create the venv and `pip install -e ".[dev]"` as
+   below, then run one scenario at a time. Each takes about 40 seconds and ends with the verdict:
+
+   ```bash
+   scripts/demo-watch.sh slow-sink   # -> slow-sink
+   scripts/demo-watch.sh stuck       # -> stuck-partition
+   scripts/demo-watch.sh skip        # -> lost-events (lag 0, events missing)
+   scripts/demo-watch.sh dlq         # -> healthy (nothing lost, bad records parked)
+   ```
+3. **Kubernetes (KEDA, Strimzi)**: `scripts/k8s-up.sh`, then single experiments with
+   `python -m beautypipe.k8s_bench --experiments poison-fail-keda`. The full set takes about 40 minutes, so show recorded
+   results or a screen recording of one experiment rather than running it live.
+
 ## Layout
 
 | Path | Purpose |
