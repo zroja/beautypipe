@@ -455,18 +455,42 @@ Three ways to show this, from safest to most work:
 1. **No infrastructure**: show the charts and tables in this README (`results-k8s/lookalike.png`, `results-k8s/scaling-vs-sink.png`,
    `results-k8s/malformed-events.png`, `results-lag-probe/lag-probe.png`). `python -m beautypipe.lookalike` rebuilds the
    look-alike chart from the recorded data in a second.
-2. **Live on a laptop (about 10 minutes of setup)**: `docker compose up -d`, create the venv and `pip install -e ".[dev]"` as
-   below, then run one scenario at a time. Each takes about 40 seconds and ends with the verdict:
-
-   ```bash
-   scripts/demo-watch.sh slow-sink   # -> slow-sink
-   scripts/demo-watch.sh stuck       # -> stuck-partition
-   scripts/demo-watch.sh skip        # -> lost-events (lag 0, events missing)
-   scripts/demo-watch.sh dlq         # -> healthy (nothing lost, bad records parked)
-   ```
+2. **Live on a laptop (about 10 minutes of setup)**, described below.
 3. **Kubernetes (KEDA, Strimzi)**: `scripts/k8s-up.sh`, then single experiments with
    `python -m beautypipe.k8s_bench --experiments poison-fail-keda`. The full set takes about 40 minutes, so show recorded
    results or a screen recording of one experiment rather than running it live.
+
+### Live demo: setup
+
+```bash
+docker compose up -d                       # Apache Kafka on :9092, Postgres on :5432
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+python -m pytest                           # expect: 50 passed (use "python -m", a conda pytest may not see the venv)
+```
+
+If port 5432 is already taken on your machine, use `POSTGRES_PORT=5433 docker compose up -d` and
+`export DATABASE_URL=postgresql://beauty:beauty@localhost:5433/beauty` in every terminal you run the demo from. Shut down with
+`docker compose down`.
+
+### Live demo: run of show
+
+Each scenario takes about 40 seconds, resets the events tables, and ends with a verdict from `beautypipe.watch`.
+
+| Step | Point | Run or show | What to point at |
+|---|---|---|---|
+| 1 | Lag is zero but events are gone | `scripts/demo-watch.sh skip` | `backlog 0`, verdict `lost-events` (79 events missing) |
+| 2 | A dead-letter topic keeps them | `scripts/demo-watch.sh dlq` | `dead-lettered 79`, verdict `healthy` |
+| 3 | Three causes look identical on a lag graph | `results-k8s/lookalike.png` | Top row alike, bottom row different |
+| 4 | Slow sink | `scripts/demo-watch.sh slow-sink` | Backlog climbs, `moving=++++`: more consumers would help |
+| 5 | Stuck partition | `scripts/demo-watch.sh stuck` | `moving=!!!!`, `stored 0/s`: more pods cannot help |
+| 6 | Starved database | `results-k8s/lookalike.png`, middle column | Recorded Kubernetes data, not live: Postgres CPU throttled |
+| 7 | When KEDA helps and when it only adds cost | `results-k8s/scaling-vs-sink.png`, `results-k8s/malformed-events.png` | 428 vs 64 pod-seconds; 3,435 vs 2,316 events stored |
+| 8 | The probe that blocked the consumer | `results-lag-probe/lag-probe.png` | Self-reported (dashed) vs real (solid) throughput |
+| 9 | The checklist | [The three-question checklist](#the-three-question-checklist) | Moving? Saturated? Did everything arrive? |
+
+Absolute numbers depend on the machine (Postgres in a Docker VM on macOS writes much more slowly than on Linux, so the
+slow-sink backlog grows faster there); the verdicts should not.
 
 ## Layout
 
