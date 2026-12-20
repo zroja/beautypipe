@@ -7,9 +7,8 @@ A small, runnable pipeline for makeup / beauty product data, built to answer one
 
 Everything is Python (`confluent-kafka`, `psycopg`, `matplotlib`). There is no Java code to write or
 read. The examples use open-source tools only: Apache Kafka (managed by the Strimzi operator on Kubernetes), KEDA,
-Kubernetes and PostgreSQL. Redpanda, a Kafka-compatible broker that is source-available rather than open source, appears
-only as an optional comparison ([section 6](#6-do-the-results-hold-on-another-broker-redpanda) and
-`docker-compose.redpanda.yml`).
+Kubernetes and PostgreSQL. Side experiments (a Redpanda comparison, Parquet storage, real catalog data) live in the
+[appendix](docs/appendix-extras.md) and are not needed for the talk.
 
 ## The talk in four claims, and where each one is shown
 
@@ -25,7 +24,7 @@ only as an optional comparison ([section 6](#6-do-the-results-hold-on-another-br
 4. **Measure backlog and staleness outside the consumer**, and answer three questions before you autoscale on any queue
    ([the checklist](#the-three-question-checklist) and [`beautypipe.watch`](#measuring-backlog-and-staleness-outside-the-consumer)).
 
-The Kubernetes experiments ran on Kafka only. The checklist is written so that it carries over to other queues KEDA can
+The Kubernetes experiments ran on Apache Kafka only (a repeat on a second broker is in the appendix). The checklist is written so that it carries over to other queues KEDA can
 scale on (SQS, RabbitMQ, Pub/Sub and so on); that is reasoning, not something tested here.
 
 Experiments, in the order they are described below:
@@ -37,10 +36,9 @@ Experiments, in the order they are described below:
    a producer deploys a new schema version, and bad events arrive. Crash loop, silent loss, or dead-letter topic?
 4. **The lag probe** ([below](#a-lag-probe-that-slowed-the-consumer-it-measured)): measuring lag inside the consumer
    versus outside it.
-5. **Storage format** ([Postgres vs Parquet + DuckDB](#storage-format-postgres-vs-parquet--duckdb)): the same
-   2 million events in a row store and in a columnar format, ingest cost, disk, and which queries each one wins.
-6. **Real catalog data** ([Open Beauty Facts](#real-catalog-data-open-beauty-facts)): the product catalog can be
-   real, not generated. The events are always synthetic.
+
+Extras that are not part of the talk (Redpanda comparison, Postgres vs Parquet + DuckDB storage, real catalog data) are in the
+[appendix](docs/appendix-extras.md).
 
 ## The three-question checklist
 
@@ -145,13 +143,13 @@ producer ──► Kafka topic (4 partitions, keyed by product) ──► consum
   (`Ruby Woo`, `RUBY-WOO 01`, `Rubý Woo #3`, `No. 12 Ruby Woo (Matte)`). The batch job collapses these into
   canonical keys (`beautypipe/normalize.py`).
 - **Real catalog option**: `CATALOG=obf` swaps the generated catalog for 1,126 real makeup products from Open Beauty
-  Facts, with their ingredient lists ([details and limits](#real-catalog-data-open-beauty-facts)). All results in the
+  Facts, with their ingredient lists ([details and limits](docs/appendix-extras.md#c-real-catalog-data-open-beauty-facts)). All results in the
   Results and Kubernetes sections below were measured with the default synthetic catalog.
 - **Four sinks**, same consumer, same data:
   - `blackhole`: does nothing. The ceiling for Kafka plus Python deserialization alone.
   - `pg-naive`: one transaction per event (insert, bump rollup row, commit). How first versions are usually written.
   - `pg-batched`: one set-based statement and one commit per poll.
-  - `parquet`: one Parquet file per poll, read with DuckDB ([trade-offs](#storage-format-postgres-vs-parquet--duckdb)).
+  - `parquet`: one Parquet file per poll, read with DuckDB ([trade-offs](docs/appendix-extras.md#b-storage-format-postgres-vs-parquet--duckdb)).
 - **Idempotent by design**: events are inserted with `ON CONFLICT DO NOTHING`, and the per-product rollup is only
   incremented for rows that were actually inserted. Redelivery and full replays cannot double count.
 - **Instrumented consumer**: per-second lag, throughput, sink call latency and end-to-end latency.
@@ -250,8 +248,8 @@ projects. The producer and all measurements run outside the consumers: the backl
 come from its container cgroup. Raw samples are in [`results-k8s/`](results-k8s/) and the full tables in
 [`results-k8s/summary.md`](results-k8s/summary.md).
 
-All numbers in sections 1 to 5 are from Apache Kafka 4.3.1 (KRaft, one node) under Strimzi 1.2.0. I ran the same
-experiments on Redpanda too; they are compared in [section 6](#6-do-the-results-hold-on-another-broker-redpanda).
+All numbers in sections 1 to 5 are from Apache Kafka 4.3.1 (KRaft, one node) under Strimzi 1.2.0. (I repeated them on
+Redpanda as a side check; that is in the [appendix](docs/appendix-extras.md#a-do-the-results-hold-on-another-broker-redpanda).)
 
 ### 1. What happens when a consumer pod dies?
 
@@ -366,41 +364,6 @@ topic with no retention policy or alerting. A production DLQ needs an alert on i
 The DLQ publish is flushed before offsets are committed, so a crash in between can produce duplicate dead letters;
 `beautypipe.dlq` deduplicates them by source partition and offset.
 
-### 6. Do the results hold on another broker (Redpanda)?
-
-To check that nothing above depends on the broker, I repeated every experiment on **Redpanda v25.2.3**, a Kafka-compatible
-broker (source-available, not Apache-licensed), with the same consumer code, producer and harness; only the bootstrap
-address differs. Results are in [`results-k8s-redpanda/`](results-k8s-redpanda/summary.md), side by side in
-[`comparison.md`](results-k8s/comparison.md). Switch brokers with `BROKER=redpanda scripts/k8s-up.sh`, then
-`python -m beautypipe.k8s_bench --broker redpanda`.
-
-| Experiment | Apache Kafka on Strimzi | Redpanda |
-|---|---|---|
-| Per-event sink, 1 pod, 3,000/s: peak backlog, drain | 138,840, 180 s | 134,322, 164 s |
-| Per-event sink, KEDA: peak backlog, drain, pods, pod-seconds | 42,261, 10 s, 8, 428 | 33,813, 7 s, 8, 398 |
-| Batched sink, 1 pod: peak backlog, pod-seconds | 556, 64 | 548, 62 |
-| Postgres 0.05 CPU, 1 pod: drain | 54 s | 56 s |
-| Postgres 0.05 CPU, KEDA: drain, pods, pod-seconds | 52 s, 6, 364 | 55 s, 5, 370 |
-| Hard crash: peak backlog, back under 1,000 after | 19,978, 11 s | 20,083, 11 s |
-| Graceful pod deletion: peak backlog, back under 1,000 after | 6,845, 5 s | 541, 2 s |
-| Schema v2, v1-only consumer, fail-fast: stored | 14,799 of 44,999 | 14,930 of 44,995 |
-| Schema v2, v1-only consumer, DLQ then redrive: stored | 44,997 of 44,997 | 44,998 of 44,998 |
-| 0.2% malformed, fail-fast: stored (valid events about 44,883) | 2,316 | 1,800 |
-| 0.2% malformed, fail-fast + KEDA: stored | 3,435 | 2,330 |
-| 0.5% malformed: skip loses / DLQ loses | 237 / 0 | 237 / 0 |
-
-- **Every conclusion held on both brokers**, and rollup mismatches were 0 in every run on both.
-- **One difference I did not expect and did not investigate**: graceful pod deletion produced a peak backlog of 6,845
-  events on Kafka against 541 on Redpanda (5 s to recover against 2 s). It is one run on each, and the cause could be
-  the group coordinator, the broker, or run-to-run noise; I would not claim it is a property of either broker.
-- Small differences (for example KEDA's peak backlog of 42,261 against 33,813) are within what I would expect from one run
-  on a shared VM.
-- The Redpanda runs of the starved-Postgres experiment did not record consumer restarts, so I cannot say whether the
-  readiness-probe crash described in section 3 also happened there.
-- Limits: a single Kafka node (no replication, ephemeral storage, 768 MB heap) against a single Redpanda node, so this
-  compares behaviour of the pipeline, not the brokers' performance or Strimzi's high-availability features. Only one
-  broker ran in the cluster at a time (both use host port 31092 and the VM is small).
-
 ### Honest limitations and things that went wrong
 
 - Everything runs on one 4 vCPU VM in a single-node kind cluster with a single Kafka broker, so the producer, broker,
@@ -409,15 +372,14 @@ address differs. Results are in [`results-k8s-redpanda/`](results-k8s-redpanda/s
   are not limited. The 0.05 CPU limit is deliberately extreme. A first attempt with 0.25 CPU did not bind at all
   (the batched sink only needs about 0.1 cores at this rate), so I lowered it.
 - Pod-seconds are estimated from 2-second samples of ready pods.
-- Sections 1 to 5 were measured on Apache Kafka under Strimzi. Section 6 repeats them on Redpanda; the consumer code
-  did not change between brokers.
+- Sections 1 to 5 were measured on Apache Kafka under Strimzi.
 - Pitfalls hit while building this, which are good talk material:
   - `kubectl delete pod --force` still sends SIGTERM, and a consumer that handles it leaves the group cleanly, so the
     first "crash" test showed no failure at all. A real crash needed SIGKILL via the container runtime.
-  - KEDA runs in its own namespace. In my first Redpanda setup the broker advertised the short name `redpanda`, so KEDA
+  - KEDA runs in its own namespace. In my first setup the broker advertised a short in-namespace name, so KEDA
     could not reach it, **never scaled, and silently looked like "autoscaling does not help"**. The broker must advertise
-    a name that resolves from every namespace (`redpanda.default.svc.cluster.local`), and KEDA needs the fully qualified
-    bootstrap address. Both setups now use fully qualified names, and KEDA scaled in every run that enabled it.
+    a name that resolves from every namespace, and KEDA needs the fully qualified bootstrap address (here
+    `beauty-kafka-bootstrap.default.svc.cluster.local:9092`). KEDA scaled in every run that enabled it.
   - Some minimal kernels lack the netfilter `statistic` module that kube-proxy needs for Services with more than one
     backend, which breaks every Service. `scripts/k8s-up.sh` runs CoreDNS with one replica to avoid it.
 
@@ -431,95 +393,18 @@ python -m beautypipe.k8s_bench --list      # the experiments
 python -m beautypipe.k8s_bench             # all of them, about 40 minutes -> results-k8s/
 python -m beautypipe.k8s_report            # charts + results-k8s/summary.md
 
-BROKER=redpanda scripts/k8s-up.sh          # optional: swap in Redpanda for the comparison
-python -m beautypipe.k8s_bench --broker redpanda   # -> results-k8s-redpanda/
-python -m beautypipe.k8s_report --results results-k8s-redpanda
-python -m beautypipe.compare_brokers       # side-by-side table -> results-k8s/comparison.md
-
 kind delete cluster --name beautypipe      # tear down
 ```
 
 The hard-crash experiment kills the container with `docker exec <kind node> crictl stop`, so the user running the
 benchmark needs Docker access (the harness calls `sudo -n docker`).
 
-## Storage format: Postgres vs Parquet + DuckDB
-
-The same 2,000,000 events (spread over 7 days, 5,000 products) written to both stores in consumer-sized batches
-of 500, then queried. Full tables and raw numbers: [`results-storage/`](results-storage/summary.md). Reproduce with
-`pip install -e ".[columnar]"` and `python -m beautypipe.storage_bench` (about 4 minutes, needs the Postgres from
-`docker compose` or the kind cluster).
-
-| | Postgres (batched, idempotent) | Parquet (one file per batch) |
-|---|---:|---:|
-| Mean ingest per 500-event batch | 17.3 ms | 2.1 ms |
-| p99 ingest per batch | 58.8 ms | 3.2 ms |
-| Rows after 40 batches were delivered twice | 2,000,000 | 2,040,000 raw, 2,000,000 after dedupe on read |
-| Disk | 485 MB (186 table + 299 indexes) | 78 MB as 4,087 small files, 55 MB compacted into 8 |
-
-Queries, median of 5 warm runs in milliseconds (all engines returned the same answers):
-
-| Query | Postgres | DuckDB, 4,087 small files | DuckDB, small files + dedupe | DuckDB, compacted |
-|---|---:|---:|---:|---:|
-| Top 20 products by review count and rating (scan + group by) | 90 | 285 | 613 | 11 |
-| Events per hour and type over 7 days | 964 | 465 | 798 | 234 |
-| Top 20 shades by distinct users | 2,132 | 364 | n/a | 88 |
-| Last 20 events of one product | 0.3 | 352 | 635 | 14 |
-| Review count and rating of one product | 0.1 | 198 | 620 | 2.9 |
-
-What this shows, and what it does not:
-
-- **Columnar wins scans, row store wins lookups.** Compacted Parquet answered the three analytical queries 4x to 24x
-  faster than Postgres, while a Postgres index (or the maintained `product_stats` rollup row) answers point questions in a
-  fraction of a millisecond, about 30x to 50x faster than DuckDB's best case here. Neither is "better"; they serve different
-  questions, which is the argument for writing the stream to both.
-- **Small files are the price of cheap ingest.** The Parquet sink is about 8x cheaper per batch because it
-  maintains no indexes and no rollup, but the files it leaves behind are slow to read: reading 4,087 files was 2x to 68x
-  slower than reading the same data compacted into 8 sorted files (26x for the top-products scan), and dedupe-on-read
-  added another 1.7x to 3x. Compaction (1.8 s here)
-  fixes it, and sorting by product made the point lookups possible at all.
-- **Delivery semantics differ.** The Postgres sink is exactly-once in effect (idempotent insert). The Parquet sink is
-  at-least-once: a redelivered batch becomes a second file, so readers must deduplicate on `event_id` or wait for
-  compaction. Neither sink is "wrong"; know which one you are running.
-- **The comparison is not apples to apples**: Postgres paid for two secondary indexes and the rollup update on every
-  batch and fsyncs on commit; the Parquet sink does a rename but no fsync, so its ingest number is optimistic about
-  durability on power loss. Postgres was reached over a Kubernetes NodePort (adds a round trip to every query),
-  limited to 2 CPUs with default settings (128 MB `shared_buffers`, no tuning); DuckDB ran in-process with 2 threads.
-  Compaction is a separate step that must be scheduled, and it does not delete the small files here.
-- Single machine, warm caches, one dataset size. Absolute numbers will differ on object storage, where small files
-  hurt even more. Use the ratios as an illustration of the trade-off, not as a benchmark of either product.
-
-## Real catalog data: Open Beauty Facts
-
-`CATALOG=obf python -m beautypipe.batchjob seed` loads a real catalog instead of the generated one:
-1,126 makeup products (lipsticks, foundations, mascaras, nail polish and so on) extracted from
-[Open Beauty Facts](https://world.openbeautyfacts.org), stored in the repo as `beautypipe/data/obf-makeup.jsonl.gz`
-(100 KB). Rebuild it from the current export with `python -m beautypipe.obf build`.
-
-The batch refresh normalizes it the way a real pipeline has to:
-
-- **Products**: brand names and product names are collapsed into a canonical key, so the same product entered with
-  different spelling or casing becomes one (1,126 records became 1,073 distinct products).
-- **Ingredients**: 575 products have an ingredient list. Splitting and normalizing it (`aqua`, `eau` and `water` become
-  `water`, `parfum` becomes `fragrance`, duplicates removed) gives 14,590 ingredient rows and 2,519 distinct
-  ingredients, stored in `product_ingredients` for ingredient-level questions.
-- **Shades**: only 99 of the 1,126 products (about 9%) have a shade that can be extracted from the name with a
-  heuristic (`Rouge Pur 03 Rose`), the rest get one `unspecified` shade. Treat shade results on this catalog as a demo
-  of the technique, not as clean data.
-
-Limits: the **events are still synthetic** (generated over this catalog), so this makes the catalog realistic, not the
-traffic. The Open Beauty Facts data is user-contributed and incomplete. All throughput and Kubernetes results in this
-README were measured with the synthetic 5,000-product catalog and were not re-run on this one.
-
-**Licence and attribution**: the extract is licensed under the Open Database License (ODbL) v1.0 and its contents under the
-Database Contents License; see [`beautypipe/data/ATTRIBUTION.md`](beautypipe/data/ATTRIBUTION.md). Keep the attribution
-if you redistribute it.
-
 ## Run it yourself
 
 Requirements: Python 3.10+, and a Kafka-compatible broker and Postgres. With Docker:
 
 ```bash
-docker compose up -d                       # Apache Kafka on :9092, Postgres on :5432 (Redpanda: docker compose -f docker-compose.redpanda.yml up -d)
+docker compose up -d                       # Apache Kafka on :9092, Postgres on :5432
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                  # ".[report]" if you only need the charts, ".[columnar]" for Parquet/DuckDB
 
@@ -527,7 +412,7 @@ pytest                                     # unit + idempotency tests (needs Pos
 
 python -m beautypipe.bench                 # all scenarios, about 10 minutes -> results/
 python -m beautypipe.report                # results/overview.png + results/summary.md
-python -m beautypipe.storage_bench         # Postgres vs Parquet + DuckDB -> results-storage/
+python -m beautypipe.storage_bench         # appendix: Postgres vs Parquet + DuckDB -> results-storage/
 
 # lag probe inside vs outside the consumer -> results-lag-probe/
 python -m beautypipe.bench --scenarios pg-naive-1,pg-naive-1+inline-probe --rate 8000 --duration 30 --out results-lag-probe --no-replay-check
@@ -569,12 +454,12 @@ python -m beautypipe.consumer --topic beauty.events --sink parquet              
 |---|---|
 | `beautypipe/events.py` | Event model and deterministic, skewed event generator |
 | `beautypipe/catalog.py`, `normalize.py` | Messy catalog generator (or Open Beauty Facts), shade, brand and ingredient normalization |
-| `beautypipe/obf.py`, `beautypipe/data/` | Builds and stores the Open Beauty Facts makeup extract, with attribution |
+| `beautypipe/obf.py`, `beautypipe/data/` | Appendix: builds and stores the Open Beauty Facts makeup extract, with attribution |
 | `beautypipe/schema.py` | Event decoders: strict v1, and versioned (v1 + v2) with validation |
 | `beautypipe/dlq.py` | Inspect and redrive the dead-letter topic |
 | `beautypipe/producer.py` | Paced Kafka producer |
 | `beautypipe/sinks.py` | `blackhole`, `pg-naive`, `pg-batched` sinks |
-| `beautypipe/parquet_sink.py`, `storage_bench.py` | Parquet sink, compaction, Postgres vs DuckDB benchmark |
+| `beautypipe/parquet_sink.py`, `storage_bench.py` | Appendix: Parquet sink, compaction, Postgres vs DuckDB benchmark |
 | `beautypipe/consumer.py` | Instrumented consumer (lag, throughput, latency, decoder and bad-event policy, `--lag-probe`) |
 | `beautypipe/batchjob.py` | Catalog seeding and the periodic batch refresh |
 | `beautypipe/bench.py` | Runs scenarios, validates, runs the replay check |
@@ -583,9 +468,9 @@ python -m beautypipe.consumer --topic beauty.events --sink parquet              
 | `beautypipe/lookalike.py` | Chart and table: three causes of lag that look alike, from the Kubernetes results |
 | `beautypipe/probe_report.py` | Chart and table: lag probe inside vs outside the consumer |
 | `beautypipe/k8s_bench.py`, `k8s_report.py` | Kubernetes experiments and their charts |
-| `k8s/` | Manifests: Strimzi Kafka, Redpanda, Postgres, consumer Deployment, batch Job/CronJob, KEDA ScaledObject, kind config |
-| `scripts/k8s-up.sh` | Builds and loads images, creates the cluster, installs KEDA and the broker (Strimzi Kafka by default, `BROKER=redpanda` for Redpanda) |
-| `beautypipe/compare_brokers.py` | Side-by-side table of the two brokers' results |
+| `k8s/` | Manifests: Strimzi Kafka, Postgres, consumer Deployment, batch Job/CronJob, KEDA ScaledObject, kind config (`redpanda.yaml` is for the appendix comparison) |
+| `scripts/k8s-up.sh` | Builds and loads images, creates the cluster, installs KEDA and the broker (Strimzi Kafka; `BROKER=redpanda` is the appendix comparison) |
+| `beautypipe/compare_brokers.py` | Appendix: side-by-side table of the two brokers' results |
 | `Dockerfile` | Image used by the consumer, producer and batch pods |
 | `tests/` | Normalization, schema decoding, event determinism, sink idempotency, Parquet sink and `watch` verdict tests |
 
@@ -605,7 +490,7 @@ python -m beautypipe.consumer --topic beauty.events --sink parquet              
 | The three-question checklist | [The three-question checklist](#the-three-question-checklist), `watch.py`, `tests/test_watch.py` |
 | Measuring backlog and staleness outside the consumer | [Measuring backlog and staleness outside the consumer](#measuring-backlog-and-staleness-outside-the-consumer), `watch.py`, `k8s_bench.py` sampler |
 | Idempotency as the safety net | `sinks.py`, `bench.py` replay check, `tests/test_events_and_sinks.py`, [section 1](#1-what-happens-when-a-consumer-pod-dies) |
-| Extras not in the talk | [Storage formats](#storage-format-postgres-vs-parquet--duckdb), [Open Beauty Facts](#real-catalog-data-open-beauty-facts), [second broker](#6-do-the-results-hold-on-another-broker-redpanda) |
+| Extras not in the talk | [Appendix](docs/appendix-extras.md): Redpanda comparison, Postgres vs Parquet + DuckDB, Open Beauty Facts |
 
 ## License
 
